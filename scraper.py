@@ -418,30 +418,48 @@ class HCSwitchScraper:
             return None
 
     def _fmt_uptime(self, raw):
-        m = re.match(r"(?:(\d+)Day)?(?:(\d+)Hour)?(?:(\d+)Minute)?(?:(\d+)Second)?", raw)
+        raw_s = str(raw).strip()
+        if raw_s.lower().startswith("0x") or raw_s.isdigit():
+            try:
+                secs = int(raw_s, 16) if raw_s.lower().startswith("0x") else int(raw_s)
+                days, rem = divmod(secs, 86400)
+                hours, rem = divmod(rem, 3600)
+                mins, s = divmod(rem, 60)
+                parts = []
+                if days:
+                    parts.append(f"{days}d")
+                if hours:
+                    parts.append(f"{hours}h")
+                if mins:
+                    parts.append(f"{mins}m")
+                parts.append(f"{s}s")
+                return " ".join(parts)
+            except ValueError:
+                pass
+        m = re.match(r"(?:(\d+)Day)?(?:(\d+)Hour)?(?:(\d+)Minute)?(?:(\d+)Second)?", raw_s)
         if m:
             parts = []
             for v, s in zip(m.groups(), ["d", "h", "m", "s"]):
                 if v:
                     parts.append(f"{v}{s}")
-            return " ".join(parts) if parts else raw
-        return raw
+            return " ".join(parts) if parts else raw_s
+        return raw_s
 
     def _parse_counter(self, val):
         val = val.strip()
         if val.lower().startswith("0x"):
             try:
-                return int(val, 16)
+                return max(0, int(val, 16))
             except ValueError:
                 return 0
         parts = val.split("-")
         if len(parts) == 2:
             try:
-                return int(parts[0]) * 4294967296 + int(parts[1])
+                return max(0, int(parts[0]) * 4294967296 + int(parts[1]))
             except ValueError:
                 return 0
         try:
-            return int(val)
+            return max(0, int(val))
         except ValueError:
             return 0
 
@@ -927,9 +945,13 @@ class HCSwitchScraper:
         headers = {"Referer": f"{self.base_url}{referer_path}"}
         
         post_data = None
-        if method.upper() == "POST" and "post_data" in reboot_cfg:
-            post_data = urllib.parse.urlencode(reboot_cfg["post_data"]).encode()
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if method.upper() == "POST":
+            if "raw_body" in reboot_cfg:
+                post_data = str(reboot_cfg["raw_body"]).encode("utf-8")
+                headers["Content-Type"] = "text/plain"
+            elif "post_data" in reboot_cfg:
+                post_data = urllib.parse.urlencode(reboot_cfg["post_data"]).encode()
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
             
         req = urllib.request.Request(f"{self.base_url}{url_path}", data=post_data, headers=headers)
         try:
@@ -1002,6 +1024,11 @@ class HCSwitchScraper:
             port = str(item.get(port_key, ""))
             m_type = str(item.get(type_key, "dynamic"))
             vlan = str(item.get(vlan_key, "1"))
+            if mac_cfg.get("vlan_format") == "hex":
+                try:
+                    vlan = str(int(vlan, 16))
+                except ValueError:
+                    pass
             
             if mac:
                 entries.append({
@@ -1375,7 +1402,10 @@ class HCSwitchScraper:
                         data = json.loads(info_html)
                         mappings = info_cfg.get("mappings", {})
                         for key, json_key in mappings.items():
-                            device_info[key] = str(data.get(json_key, ""))
+                            val = str(data.get(json_key, ""))
+                            if key == "uptime":
+                                val = self._fmt_uptime(val)
+                            device_info[key] = val
                     except Exception as e:
                         logger.error(f"Error parsing JSON device_info: {e}")
                 else:
@@ -1415,12 +1445,27 @@ class HCSwitchScraper:
                             port_list = port_list.get(list_key, [])
                             
                         mapping = ports_cfg.get("mapping", {})
+                        port_num_key = mapping.get("port", "portNum")
+                        admin_key = mapping.get("admin_state", "enabled")
+
+                        admin_map = {}
+                        admin_url = ports_cfg.get("admin_url")
+                        if admin_url:
+                            admin_html = self._fetch(admin_url)
+                            if admin_html:
+                                try:
+                                    admin_list = json.loads(admin_html)
+                                    if isinstance(admin_list, list):
+                                        for a_obj in admin_list:
+                                            ap = str(a_obj.get(port_num_key, ""))
+                                            if ap:
+                                                admin_map[ap] = a_obj.get(admin_key, 1)
+                                except Exception as ae:
+                                    logger.debug(f"Error parsing JSON admin_url {admin_url}: {ae}")
+
                         for port_obj in port_list:
-                            port_num_key = mapping.get("port", "portNum")
                             port_num = str(port_obj.get(port_num_key, ""))
-                            
-                            admin_key = mapping.get("admin_state", "enabled")
-                            admin_enabled = port_obj.get(admin_key, 1)
+                            admin_enabled = admin_map.get(port_num, port_obj.get(admin_key, 1))
                             
                             if admin_enabled == 0 or admin_enabled is False:
                                 status_val = "disable"
@@ -1430,7 +1475,7 @@ class HCSwitchScraper:
                             else:
                                 link_key = mapping.get("link", "link")
                                 link_code = port_obj.get(link_key, 0)
-                                if isinstance(link_code, (int, float)):
+                                if isinstance(link_code, (int, float)) and not isinstance(link_code, bool):
                                     link_code = int(link_code)
                                     if link_code == 0:
                                         status_val = "down"
@@ -1451,19 +1496,53 @@ class HCSwitchScraper:
                                         speed_val, duplex_val = link_map.get(link_code, ("Auto", "Full"))
                                         link_val = f"Link Up"
                                 else:
-                                    link_str = str(link_code)
-                                    status_val = "up" if "up" in link_str.lower() else "down"
-                                    link_val = link_str
-                                    speed_val = str(port_obj.get(mapping.get("speed", "speed"), "Auto"))
-                                    duplex_val = str(port_obj.get(mapping.get("duplex", "duplex"), "Full"))
+                                    link_str = str(link_code).strip()
+                                    link_lower = link_str.lower()
+                                    if link_lower in ("down", "link down", "0", "", "none", "off"):
+                                        status_val = "down"
+                                        link_val = "Link Down"
+                                        speed_val = "Auto"
+                                        duplex_val = ""
+                                    elif "disabl" in link_lower:
+                                        status_val = "disable"
+                                        link_val = "Disabled"
+                                        speed_val = "Disabled"
+                                        duplex_val = "Disabled"
+                                    else:
+                                        status_val = "up"
+                                        link_val = "Link Up"
+                                        duplex_val = "Full"
+                                        speed_key = mapping.get("speed", "speed")
+                                        duplex_key = mapping.get("duplex", "duplex")
+                                        if speed_key and speed_key != link_key and speed_key in port_obj:
+                                            speed_val = str(port_obj.get(speed_key, "Auto"))
+                                        elif "up" in link_lower:
+                                            speed_val = str(port_obj.get("speed", "Auto"))
+                                        else:
+                                            upper = link_str.upper()
+                                            if upper.endswith("-HD"):
+                                                speed_val = upper[:-3]
+                                                duplex_val = "Half"
+                                            elif upper.endswith("-FD"):
+                                                speed_val = upper[:-3]
+                                                duplex_val = "Full"
+                                            else:
+                                                speed_val = upper
+                                        if duplex_key and duplex_key != link_key and duplex_key in port_obj:
+                                            duplex_val = str(port_obj.get(duplex_key, "Full"))
                                     
                             flow_key = mapping.get("flow_control", "flow")
-                            flow_val = str(port_obj.get(flow_key, ""))
+                            flow_val = str(port_obj.get(flow_key, "")) if flow_key else ""
                             
-                            tx_pkts = self._parse_counter(str(port_obj.get(mapping.get("tx_packets", "txG"), "0")))
-                            rx_pkts = self._parse_counter(str(port_obj.get(mapping.get("rx_packets", "rxG"), "0")))
-                            tx_bytes = self._parse_counter(str(port_obj.get(mapping.get("tx_bytes", "txB"), "0")))
-                            rx_bytes = self._parse_counter(str(port_obj.get(mapping.get("rx_bytes", "rxB"), "0")))
+                            tx_pkt_key = mapping.get("tx_packets", "txG")
+                            rx_pkt_key = mapping.get("rx_packets", "rxG")
+                            tx_byte_key = mapping.get("tx_bytes")
+                            rx_byte_key = mapping.get("rx_bytes")
+
+                            tx_pkts = self._parse_counter(str(port_obj.get(tx_pkt_key, "0"))) if tx_pkt_key else 0
+                            rx_pkts = self._parse_counter(str(port_obj.get(rx_pkt_key, "0"))) if rx_pkt_key else 0
+                            tx_bytes = self._parse_counter(str(port_obj.get(tx_byte_key, "0"))) if tx_byte_key else 0
+                            rx_bytes = self._parse_counter(str(port_obj.get(rx_byte_key, "0"))) if rx_byte_key else 0
                             
                             ports.append({
                                 "port": port_num,
@@ -1594,66 +1673,86 @@ class HCSwitchScraper:
 
         # 3. Scraping transmission statistics
         stats_cfg = template.get("statistics", {})
-        has_stats = len(ports) > 0 and any(p.get("tx_packets", 0) > 0 for p in ports)
-        if stats_cfg and not has_stats:
-            url = stats_cfg.get("url", "/port.cgi?page=stats")
-            stats_html = self._fetch(url)
-            if stats_html:
-                soup = BeautifulSoup(stats_html, "html.parser")
-                stats_table = soup.find("table")
-                if stats_table:
-                    rows = stats_table.find_all("tr")
-                    if len(rows) > 0:
-                        first_row = rows[0]
-                        headers = [c.get_text(strip=True).strip().lower() for c in first_row.find_all(["td", "th"])]
-                        
-                        tx_pkt_idx = -1
-                        rx_pkt_idx = -1
-                        tx_bytes_idx = -1
-                        rx_bytes_idx = -1
-                        
-                        # Match lists
-                        terms = stats_cfg.get("terms", {})
-                        tx_pkt_terms = terms.get("tx_packets", ["txgoodpkt", "txpackets", "tx packet", "txok", "tx_pkt", "tx pkt"])
-                        rx_pkt_terms = terms.get("rx_packets", ["rxgoodpkt", "rxpackets", "rx packet", "rxok", "rx_pkt", "rx pkt"])
-                        tx_bytes_terms = terms.get("tx_bytes", ["txbytes", "tx byte", "tx_octet", "tx octet", "txgoodbytes", "tx_bytes"])
-                        rx_bytes_terms = terms.get("rx_bytes", ["rxbytes", "rx byte", "rx_octet", "rx octet", "rxgoodbytes", "rx_bytes"])
-                        
-                        for idx, h in enumerate(headers):
-                            is_bytes = any(term in h for term in ["byte", "octet"])
-                            if not is_bytes and (any(term in h for term in tx_pkt_terms) or h == "tx"):
-                                tx_pkt_idx = idx
-                            elif not is_bytes and (any(term in h for term in rx_pkt_terms) or h == "rx"):
-                                rx_pkt_idx = idx
-                            elif any(term in h for term in tx_bytes_terms):
-                                tx_bytes_idx = idx
-                            elif any(term in h for term in rx_bytes_terms):
-                                rx_bytes_idx = idx
-                                
-                        if tx_pkt_idx == -1: tx_pkt_idx = 3
-                        if rx_pkt_idx == -1: rx_pkt_idx = 5 if "rxgoodpkt" in headers else 4
-                        
-                        for row in rows[1:]:
-                            cells = row.find_all("td")
-                            if len(cells) > max(tx_pkt_idx, rx_pkt_idx):
-                                port_name = cells[0].get_text(strip=True)
-                                for p in ports:
-                                    if p["port"] == port_name.replace("Port ", ""):
-                                        tx_pkts = self._parse_counter(cells[tx_pkt_idx].get_text(strip=True))
-                                        rx_pkts = self._parse_counter(cells[rx_pkt_idx].get_text(strip=True))
-                                        p["tx_packets"] = tx_pkts
-                                        p["rx_packets"] = rx_pkts
-                                        
-                                        if tx_bytes_idx != -1 and len(cells) > tx_bytes_idx:
-                                            p["tx_bytes"] = self._parse_counter(cells[tx_bytes_idx].get_text(strip=True))
-                                        else:
-                                            p["tx_bytes"] = tx_pkts * 800
+        if stats_cfg:
+            stats_fmt = stats_cfg.get("format", template.get("format", "html"))
+            stats_url = stats_cfg.get("url", "/port.cgi?page=stats")
+            if stats_fmt == "json" and "{port}" in stats_url:
+                has_bytes = len(ports) > 0 and any(p.get("tx_bytes", 0) > 0 or p.get("rx_bytes", 0) > 0 for p in ports)
+                if not has_bytes:
+                    import json
+                    rx_idx = stats_cfg.get("rx_bytes_index", 0)
+                    tx_idx = stats_cfg.get("tx_bytes_index", 1)
+                    for p in ports:
+                        try:
+                            c_html = self._fetch(stats_url.format(port=p["port"]))
+                            if c_html:
+                                c_arr = json.loads(c_html)
+                                if isinstance(c_arr, list):
+                                    if isinstance(rx_idx, int) and len(c_arr) > rx_idx:
+                                        p["rx_bytes"] = self._parse_counter(str(c_arr[rx_idx]))
+                                    if isinstance(tx_idx, int) and len(c_arr) > tx_idx:
+                                        p["tx_bytes"] = self._parse_counter(str(c_arr[tx_idx]))
+                        except Exception as e:
+                            logger.debug(f"Error fetching JSON counters for port {p['port']} on {self.ip}: {e}")
+            elif not (len(ports) > 0 and any(p.get("tx_packets", 0) > 0 for p in ports)):
+                url = stats_url
+                stats_html = self._fetch(url)
+                if stats_html:
+                    soup = BeautifulSoup(stats_html, "html.parser")
+                    stats_table = soup.find("table")
+                    if stats_table:
+                        rows = stats_table.find_all("tr")
+                        if len(rows) > 0:
+                            first_row = rows[0]
+                            headers = [c.get_text(strip=True).strip().lower() for c in first_row.find_all(["td", "th"])]
+                            
+                            tx_pkt_idx = -1
+                            rx_pkt_idx = -1
+                            tx_bytes_idx = -1
+                            rx_bytes_idx = -1
+                            
+                            # Match lists
+                            terms = stats_cfg.get("terms", {})
+                            tx_pkt_terms = terms.get("tx_packets", ["txgoodpkt", "txpackets", "tx packet", "txok", "tx_pkt", "tx pkt"])
+                            rx_pkt_terms = terms.get("rx_packets", ["rxgoodpkt", "rxpackets", "rx packet", "rxok", "rx_pkt", "rx pkt"])
+                            tx_bytes_terms = terms.get("tx_bytes", ["txbytes", "tx byte", "tx_octet", "tx octet", "txgoodbytes", "tx_bytes"])
+                            rx_bytes_terms = terms.get("rx_bytes", ["rxbytes", "rx byte", "rx_octet", "rx octet", "rxgoodbytes", "rx_bytes"])
+                            
+                            for idx, h in enumerate(headers):
+                                is_bytes = any(term in h for term in ["byte", "octet"])
+                                if not is_bytes and (any(term in h for term in tx_pkt_terms) or h == "tx"):
+                                    tx_pkt_idx = idx
+                                elif not is_bytes and (any(term in h for term in rx_pkt_terms) or h == "rx"):
+                                    rx_pkt_idx = idx
+                                elif any(term in h for term in tx_bytes_terms):
+                                    tx_bytes_idx = idx
+                                elif any(term in h for term in rx_bytes_terms):
+                                    rx_bytes_idx = idx
+                                    
+                            if tx_pkt_idx == -1: tx_pkt_idx = 3
+                            if rx_pkt_idx == -1: rx_pkt_idx = 5 if "rxgoodpkt" in headers else 4
+                            
+                            for row in rows[1:]:
+                                cells = row.find_all("td")
+                                if len(cells) > max(tx_pkt_idx, rx_pkt_idx):
+                                    port_name = cells[0].get_text(strip=True)
+                                    for p in ports:
+                                        if p["port"] == port_name.replace("Port ", ""):
+                                            tx_pkts = self._parse_counter(cells[tx_pkt_idx].get_text(strip=True))
+                                            rx_pkts = self._parse_counter(cells[rx_pkt_idx].get_text(strip=True))
+                                            p["tx_packets"] = tx_pkts
+                                            p["rx_packets"] = rx_pkts
                                             
-                                        if rx_bytes_idx != -1 and len(cells) > rx_bytes_idx:
-                                            p["rx_bytes"] = self._parse_counter(cells[rx_bytes_idx].get_text(strip=True))
-                                        else:
-                                            p["rx_bytes"] = rx_pkts * 800
-                                        break
+                                            if tx_bytes_idx != -1 and len(cells) > tx_bytes_idx:
+                                                p["tx_bytes"] = self._parse_counter(cells[tx_bytes_idx].get_text(strip=True))
+                                            else:
+                                                p["tx_bytes"] = tx_pkts * 800
+                                                
+                                            if rx_bytes_idx != -1 and len(cells) > rx_bytes_idx:
+                                                p["rx_bytes"] = self._parse_counter(cells[rx_bytes_idx].get_text(strip=True))
+                                            else:
+                                                p["rx_bytes"] = rx_pkts * 800
+                                            break
 
         # 4. Scraping DHCP Snooping
         dhcp_snooping = {"enabled": False, "ports": {}}

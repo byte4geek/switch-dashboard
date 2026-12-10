@@ -109,7 +109,7 @@ os.makedirs(DEVICE_TEMPLATES_DIR, exist_ok=True)
 VENDORS_TXT_PATH = os.path.join(DATA_DIR, "mac_vendors.txt")
 OUI36_TXT_PATH = os.path.join(DATA_DIR, "oui36.txt")
 OUI_TXT_PATH = os.path.join(DATA_DIR, "oui.txt")
-VERSION = "2026.7.1"
+VERSION = "2026.7.2"
 
 
 
@@ -332,7 +332,18 @@ def save_notes(n):
 def load_counters():
     if os.path.exists(COUNTERS_PATH):
         with open(COUNTERS_PATH) as f:
-            return json.load(f)
+            data = json.load(f)
+        for v in data.values():
+            if isinstance(v, dict):
+                if v.get("tx", 0) < 0:
+                    v["tx"] = 0
+                if v.get("rx", 0) < 0:
+                    v["rx"] = 0
+                if v.get("cum_tx", 0) < 0:
+                    v["cum_tx"] = max(0, v.get("tx", 0))
+                if v.get("cum_rx", 0) < 0:
+                    v["cum_rx"] = max(0, v.get("rx", 0))
+        return data
     return {}
 
 
@@ -358,9 +369,9 @@ def load_history():
                             for pt in v:
                                 tx_val = pt.get("tx", 0)
                                 rx_val = pt.get("rx", 0)
-                                if tx_val > 12_500_000_000:
+                                if tx_val > 12_500_000_000 or tx_val < 0:
                                     tx_val = 0
-                                if rx_val > 12_500_000_000:
+                                if rx_val > 12_500_000_000 or rx_val < 0:
                                     rx_val = 0
                                 pt["tx"] = tx_val
                                 pt["rx"] = rx_val
@@ -381,9 +392,9 @@ def load_history():
                             for pt in v:
                                 tx_val = pt.get("tx", 0)
                                 rx_val = pt.get("rx", 0)
-                                if tx_val > 12_500_000_000:
+                                if tx_val > 12_500_000_000 or tx_val < 0:
                                     tx_val = 0
-                                if rx_val > 12_500_000_000:
+                                if rx_val > 12_500_000_000 or rx_val < 0:
                                     rx_val = 0
                                 pt["tx"] = tx_val
                                 pt["rx"] = rx_val
@@ -564,12 +575,21 @@ def update_cache():
 
 
             # Accumulate cumulative counters
+            UINT32_MAX_PLUS_1 = 4_294_967_296
+            scrape_failed = bool(data.get("error"))
             for p in data.get("ports", []):
                 port = p["port"]
                 key = f"{ip}:{port}"
                 last = counters.get(key, {"tx": 0, "rx": 0, "cum_tx": 0, "cum_rx": 0, "ts": None})
-                cur_tx = p.get("tx_bytes", 0)
-                cur_rx = p.get("rx_bytes", 0)
+
+                if scrape_failed or p.get("status") == "unknown":
+                    # Preserve last known counters on failed scrape so 0s don't corrupt deltas
+                    p["cum_tx"] = max(0, last.get("cum_tx", 0))
+                    p["cum_rx"] = max(0, last.get("cum_rx", 0))
+                    continue
+
+                cur_tx = max(0, int(p.get("tx_bytes", 0) or 0))
+                cur_rx = max(0, int(p.get("rx_bytes", 0) or 0))
 
                 # Determine baseline or calculation delta
                 ts_exists = (last.get("ts") is not None)
@@ -582,26 +602,22 @@ def update_cache():
                     # Calculate delta for TX
                     if cur_tx >= last["tx"]:
                         delta_tx = cur_tx - last["tx"]
+                    elif 2_000_000_000 < last["tx"] <= UINT32_MAX_PLUS_1 and cur_tx < UINT32_MAX_PLUS_1:
+                        # 32-bit counter wrap-around
+                        delta_tx = (UINT32_MAX_PLUS_1 - last["tx"]) + cur_tx
                     else:
-                        # Counter wrapped or switch rebooted
-                        if last["tx"] > 2_000_000_000:
-                            # Highly likely 32-bit counter wrap
-                            delta_tx = (4_294_967_296 - last["tx"]) + cur_tx
-                        else:
-                            # Likely switch reboot, counter reset to 0
-                            delta_tx = cur_tx
+                        # Switch reboot or 64-bit counter reset
+                        delta_tx = cur_tx
                     
                     # Calculate delta for RX
                     if cur_rx >= last["rx"]:
                         delta_rx = cur_rx - last["rx"]
+                    elif 2_000_000_000 < last["rx"] <= UINT32_MAX_PLUS_1 and cur_rx < UINT32_MAX_PLUS_1:
+                        # 32-bit counter wrap-around
+                        delta_rx = (UINT32_MAX_PLUS_1 - last["rx"]) + cur_rx
                     else:
-                        # Counter wrapped or switch rebooted
-                        if last["rx"] > 2_000_000_000:
-                            # Highly likely 32-bit counter wrap
-                            delta_rx = (4_294_967_296 - last["rx"]) + cur_rx
-                        else:
-                            # Likely switch reboot, counter reset to 0
-                            delta_rx = cur_rx
+                        # Switch reboot or 64-bit counter reset
+                        delta_rx = cur_rx
 
                 # Sanity check: prevent impossible speed spikes from counter rollovers/glitches
                 last_ts = last.get("ts")
@@ -638,15 +654,17 @@ def update_cache():
                     # Max bytes physically possible (with 1.5x buffer for bursts/overhead)
                     max_bytes_limit = (link_speed_bps * dt * 1.5) / 8
 
-                    if delta_tx > max_bytes_limit:
+                    if delta_tx > max_bytes_limit or delta_tx < 0:
                         logger.warning(f"[SanityCheck] Impossible TX byte delta on {key} ({delta_tx} bytes in {dt:.1f}s, limit {max_bytes_limit:.0f} bytes). Discarding delta.")
                         delta_tx = 0
-                    if delta_rx > max_bytes_limit:
+                    if delta_rx > max_bytes_limit or delta_rx < 0:
                         logger.warning(f"[SanityCheck] Impossible RX byte delta on {key} ({delta_rx} bytes in {dt:.1f}s, limit {max_bytes_limit:.0f} bytes). Discarding delta.")
                         delta_rx = 0
 
-                cum_tx = last["cum_tx"] + delta_tx
-                cum_rx = last["cum_rx"] + delta_rx
+                delta_tx = max(0, delta_tx)
+                delta_rx = max(0, delta_rx)
+                cum_tx = max(0, last.get("cum_tx", 0)) + delta_tx
+                cum_rx = max(0, last.get("cum_rx", 0)) + delta_rx
 
                 counters[key] = {"tx": cur_tx, "rx": cur_rx,
                                  "cum_tx": cum_tx, "cum_rx": cum_rx, "ts": now}
@@ -1133,7 +1151,7 @@ def send_telemetry_packet(event_type):
             }
         
         import base64
-        
+        # Decodes "https://switch-dashboard.byte4geek.workers.dev"
         url = base64.b64decode("aHR0cHM6Ly9zd2l0Y2gtZGFzaGJvYXJkLmJ5dGU0Z2Vlay53b3JrZXJzLmRldg==").decode("utf-8")
         req = urllib.request.Request(
             url,

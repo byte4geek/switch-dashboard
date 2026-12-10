@@ -18,27 +18,32 @@ device_info:
     ip: "ip_address"
     firmware: "sw_ver"
     model: "hw_ver"
+    uptime: "uptime"
 
-# Port Link Settings, Speeds and Tx/Rx statistical counters are all served via JSON in /status.json
+# Port link state and good packet counters are served via /traffic.json;
+# administrative enable state is merged from /ports.json
 ports:
-  url: "/status.json"
+  url: "/traffic.json"
+  admin_url: "/ports.json"
   format: "json"
   mapping:
-    port: "portNum"
+    port: "port"
     admin_state: "enabled"
     link: "link"
     tx_packets: "txG"
     rx_packets: "rxG"
-    tx_bytes: "txB"
-    rx_bytes: "rxB"
 
-# statistics is handled directly in ports block above, no separate Stats fetch required
+# Per-port 64-bit octet counters are served via /counters.json?port=<port>
+# Index 0: Interface-in Octets (RX), Index 1: Interface-out Octets (TX)
 statistics:
-  url: "/status.json"
+  url: "/counters.json?port={port}"
+  format: "json"
+  rx_bytes_index: 0
+  tx_bytes_index: 1
 
-# Jumbo Frame configuration is served via /mtu.json
+# Jumbo Frame / MTU configuration is served via /ports.json
 jumbo_frame:
-  url: "/mtu.json"
+  url: "/ports.json"
   format: "json"
 
 # MAC Address Table is served via /l2.json
@@ -47,6 +52,7 @@ mac_table:
   format: "json"
   page_parameter: "idx"
   perpage_value: "3"
+  vlan_format: "hex"
   mapping:
     mac: "mac"
     port: "port"
@@ -64,5 +70,4 @@ reboot:
   url: "/cmd"
   referer_path: "/index.html"
   method: "POST"
-  post_data:
-    cmd: "reboot"
+  raw_body: "reset"
